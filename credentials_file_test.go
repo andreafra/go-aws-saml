@@ -1,8 +1,10 @@
 package main
 
 import (
-	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,9 +19,9 @@ func TestWriteCredentialProfilesWritesDefaultAlias(t *testing.T) {
 		testRole("prod", "production", "222222222222", "Admin", "PRODKEY"),
 	}
 
-	var output bytes.Buffer
-	if err := writeCredentialProfiles(&output, roles, "prod"); err != nil {
-		t.Fatalf("writeCredentialProfiles() error = %v", err)
+	output, err := mergeCredentialProfiles("", roles, "prod")
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	want := strings.Join([]string{
@@ -40,23 +42,34 @@ func TestWriteCredentialProfilesWritesDefaultAlias(t *testing.T) {
 		"",
 	}, "\n")
 
-	if got := output.String(); got != want {
+	if got := output; got != want {
 		t.Fatalf("credentials file mismatch\nwant:\n%s\ngot:\n%s", want, got)
 	}
 }
 
-func TestWriteCredentialProfilesRejectsUnknownDefault(t *testing.T) {
-	roles := []RoleWithAccount{
-		testRole("dev", "development", "111111111111", "Developer", "DEVKEY"),
+func TestMergeCredentialProfilesRetainsFailedDefaultAndUnrelatedProfiles(t *testing.T) {
+	old := "# existing file\r\n[default]\r\naws_access_key_id = OLDDEFAULT\r\n[prod]\r\naws_access_key_id = OLDPROD\r\n[dev]\r\naws_access_key_id = OLDDEV\r\ncustom = keep\r\n[external]\r\naws_access_key_id = EXTERNAL\r\n"
+	path := filepath.Join(t.TempDir(), "credentials")
+	if err := os.WriteFile(path, []byte(old), 0600); err != nil {
+		t.Fatal(err)
 	}
-
-	var output bytes.Buffer
-	err := writeCredentialProfiles(&output, roles, "prod")
-	if err == nil {
-		t.Fatal("writeCredentialProfiles() error = nil, want error")
+	roles := []RoleWithAccount{testRole("dev", "", "", "", "NEWDEV")}
+	if err := writeRolesToCredentialsFile(path, roles, "prod"); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(err.Error(), "credentials.default") {
-		t.Fatalf("error = %q, want credentials.default context", err)
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strings.Replace(old, "aws_access_key_id = OLDDEV\r\n", "aws_access_key_id = NEWDEV\r\naws_secret_access_key = NEWDEVSECRET\r\naws_session_token = NEWDEVTOKEN\r\n", 1)
+	if string(content) != want {
+		t.Fatalf("unexpected merged credentials %q", content)
+	}
+	if err := writeRolesToCredentialsFile(path, nil, "prod"); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := os.ReadFile(path); string(after) != want {
+		t.Fatal("all-failed refresh changed credentials")
 	}
 }
 
@@ -65,8 +78,7 @@ func TestWriteCredentialProfilesRejectsMissingCredentials(t *testing.T) {
 		{Account: Account{Label: "dev"}},
 	}
 
-	var output bytes.Buffer
-	err := writeCredentialProfiles(&output, roles, "")
+	_, err := mergeCredentialProfiles("", roles, "")
 	if err == nil {
 		t.Fatal("writeCredentialProfiles() error = nil, want error")
 	}
@@ -93,5 +105,36 @@ func testRole(label, env, accountNumber, iamRole, accessKey string) RoleWithAcco
 				Expiration:      aws.Time(expiration),
 			},
 		},
+	}
+}
+
+func TestConcurrentCredentialUpdatesPreserveProfiles(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "credentials")
+	var writers sync.WaitGroup
+	for _, name := range []string{"one", "two"} {
+		writers.Go(func() {
+			if err := writeRolesToCredentialsFile(path, []RoleWithAccount{testRole(name, "", "", "", "KEY")}, ""); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	writers.Wait()
+	written, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(written), "[one]") || !strings.Contains(string(written), "[two]") {
+		t.Fatalf("concurrent merge lost a profile: %v", err)
+	}
+}
+
+func TestRejectedCredentialMergeKeepsOriginal(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "credentials")
+	original := "[dev]\naws_access_key_id = OLD\n[dev]\ncustom = keep\n"
+	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeRolesToCredentialsFile(path, []RoleWithAccount{testRole("dev", "", "", "", "NEW")}, ""); err == nil {
+		t.Fatal("duplicate profile merge should fail")
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != original {
+		t.Fatal("rejected merge changed the existing credentials file")
 	}
 }

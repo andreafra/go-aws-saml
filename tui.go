@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -11,9 +12,11 @@ type defaultProfileSelectionResult struct {
 	changed    bool
 	background bool
 	quit       bool
+	detach     bool
 }
 
 type defaultProfileMenuState struct {
+	attached      bool
 	signedToken   string
 	signError     string
 	signedProfile string
@@ -21,6 +24,12 @@ type defaultProfileMenuState struct {
 }
 
 func selectDefaultProfile(stdin io.Reader, stdout io.Writer, config *Config) (defaultProfileSelectionResult, error) {
+	return chooseDefaultProfile(stdin, stdout, config, false)
+}
+
+var errMenuInterrupted = errors.New("terminal menu interrupted")
+
+func chooseDefaultProfile(stdin io.Reader, stdout io.Writer, config *Config, attached bool) (defaultProfileSelectionResult, error) {
 	if len(config.Accounts) == 0 {
 		return defaultProfileSelectionResult{}, fmt.Errorf("cannot select a default profile because no accounts are configured")
 	}
@@ -28,7 +37,7 @@ func selectDefaultProfile(stdin io.Reader, stdout io.Writer, config *Config) (de
 	reader := bufio.NewReader(stdin)
 	selectedIndex := defaultProfileSelectionIndex(*config)
 	changed := false
-	menuState := defaultProfileMenuState{}
+	menuState := defaultProfileMenuState{attached: attached}
 
 	restoreTerminal, err := enableRawTerminal(stdin)
 	if err != nil {
@@ -76,6 +85,12 @@ func selectDefaultProfile(stdin io.Reader, stdout io.Writer, config *Config) (de
 			}
 
 			requestConfig, ok, err := selectIAMAuthTokenRequest(reader, stdout, *config)
+			if errors.Is(err, errMenuInterrupted) {
+				if attached {
+					return defaultProfileSelectionResult{changed: changed, detach: true}, nil
+				}
+				continue
+			}
 			if err != nil {
 				return defaultProfileSelectionResult{}, err
 			}
@@ -96,10 +111,19 @@ func selectDefaultProfile(stdin io.Reader, stdout io.Writer, config *Config) (de
 			menuState.signedProfile = selectedProfile
 			menuState.signedTarget = displayIAMAuthTokenRequestName(requestConfig)
 			menuState.signError = ""
+		case menuKeyInterrupt:
+			if attached {
+				return defaultProfileSelectionResult{changed: changed, detach: true}, nil
+			}
+			fallthrough
 		case menuKeyQuit:
 			_, _ = fmt.Fprintln(stdout)
 			return defaultProfileSelectionResult{changed: changed, quit: true}, nil
 		case menuKeyBackground:
+			if attached {
+				_, _ = fmt.Fprintln(stdout)
+				return defaultProfileSelectionResult{changed: changed}, nil
+			}
 			selectedProfile := config.Accounts[selectedIndex].Label
 			if selectedProfile != config.Credentials.DefaultProfile {
 				config.Credentials.DefaultProfile = selectedProfile
@@ -168,7 +192,11 @@ func renderDefaultProfileMenu(stdout io.Writer, config Config, selectedIndex int
 		)
 	}
 	_, _ = fmt.Fprintln(stdout)
-	_, _ = fmt.Fprintln(stdout, "Use Up/Down to choose a tenant. Press Space or Enter to set it, u to build IAM auth token, q to quit, or d to run in background.")
+	if menuState.attached {
+		_, _ = fmt.Fprintln(stdout, "Use Up/Down to choose a tenant. Space or Enter sets it, u builds an IAM auth token, d returns to logs, Ctrl+C detaches, and q stops background refresh.")
+	} else {
+		_, _ = fmt.Fprintln(stdout, "Use Up/Down to choose a tenant. Press Space or Enter to set it, u to build IAM auth token, q to quit, or d to run in background.")
+	}
 	if menuState.signError != "" {
 		_, _ = fmt.Fprintln(stdout)
 		_, _ = fmt.Fprintf(stdout, "IAM auth token error: %s\n", menuState.signError)
@@ -206,6 +234,8 @@ func selectIAMAuthTokenRequest(reader *bufio.Reader, stdout io.Writer, config Co
 			}
 		case menuKeySelect:
 			return config.IAMAuthTokenRequests[selectedIndex], true, nil
+		case menuKeyInterrupt:
+			return IAMAuthTokenConfig{}, false, errMenuInterrupted
 		case menuKeyQuit:
 			return IAMAuthTokenConfig{}, false, nil
 		}
@@ -310,6 +340,7 @@ const (
 	menuKeySelect
 	menuKeySignURL
 	menuKeyQuit
+	menuKeyInterrupt
 	menuKeyBackground
 )
 
@@ -335,7 +366,9 @@ func readMenuKey(reader *bufio.Reader) (menuKey, error) {
 			return menuKeySelect, nil
 		case 'u':
 			return menuKeySignURL, nil
-		case 3, 'q':
+		case 3:
+			return menuKeyInterrupt, nil
+		case 'q', 'Q':
 			return menuKeyQuit, nil
 		case 'd':
 			return menuKeyBackground, nil

@@ -1,19 +1,27 @@
 name: Release
 
 on:
+  pull_request:
   push:
+    branches: [main]
     tags:
       - "v*.*.*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            binary: go-aws-saml-ubuntu-latest
+          - os: macos-latest
+            binary: go-aws-saml-macos-latest
+          - os: windows-latest
+            binary: go-aws-saml-windows-latest.exe
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -21,18 +29,30 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.22"
+          go-version-file: go.mod
+
+      - name: Test
+        run: go test ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Check Go vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
       - name: Build
-        run: go build -o go-aws-saml-${{ matrix.os }}
+        run: go build -o ${{ matrix.binary }}
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: go-aws-saml-${{ matrix.os }}
-          path: go-aws-saml-${{ matrix.os }}
+          path: ${{ matrix.binary }}
 
   release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
     needs: build
     runs-on: ubuntu-latest
     steps:

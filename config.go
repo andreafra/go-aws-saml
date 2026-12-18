@@ -7,9 +7,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"time"
 
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v3"
 )
 
 const configFileName = ".go-aws-saml.yml"
@@ -20,25 +22,34 @@ type Config struct {
 	Accounts             []Account            `yaml:"accounts"`
 	Browser              BrowserConfig        `yaml:"browser"`
 	IAMAuthTokenRequests []IAMAuthTokenConfig `yaml:"iam-auth-token-requests,omitempty"`
+	Background           BackgroundConfig     `yaml:"background,omitempty"`
 	RefreshInterval      int                  `yaml:"refresh-in-seconds"`
 }
 
+type BackgroundConfig struct {
+	Tray                     bool     `yaml:"tray,omitempty"`
+	LegacyKubernetesContexts []string `yaml:"kubernetes-contexts,omitempty"`
+}
+
 type CredentialsConfig struct {
+	KeychainID     string `yaml:"keychain-id,omitempty"`
 	DefaultProfile string `yaml:"default,omitempty"`
 	Username       string `yaml:"username"`
-	Password       string `yaml:"password"`
-	TOTP           string `yaml:"totp"`
+	Password       string `yaml:"password,omitempty"`
+	TOTP           string `yaml:"totp,omitempty"`
 }
 
 type Account struct {
-	Label         string `yaml:"label"`
-	IAMRole       string `yaml:"iam-role"`
-	SAMLProvider  string `yaml:"saml-provider"`
-	Env           string `yaml:"env"`
-	AccountNumber string `yaml:"account"`
+	KubernetesContexts []string `yaml:"kubernetes-contexts,omitempty"`
+	Label              string   `yaml:"label"`
+	IAMRole            string   `yaml:"iam-role"`
+	SAMLProvider       string   `yaml:"saml-provider"`
+	Env                string   `yaml:"env"`
+	AccountNumber      string   `yaml:"account"`
 }
 
 type BrowserConfig struct {
+	TrustedOrigins []string    `yaml:"trusted-origins,omitempty"`
 	StartingURL    string      `yaml:"starting-url"`
 	ExecutablePath string      `yaml:"executable-path,omitempty"`
 	Headless       *bool       `yaml:"headless,omitempty"`
@@ -85,7 +96,7 @@ func readConfigFile(path string) (Config, error) {
 
 	var config Config
 	if err := yaml.Unmarshal(configBytes, &config); err != nil {
-		return Config{}, fmt.Errorf("parse config file %q: %w", path, err)
+		return Config{}, fmt.Errorf("parse config file %q: invalid YAML or field type", path)
 	}
 
 	return config, nil
@@ -119,7 +130,12 @@ func writeConfigFile(path string, config Config) error {
 		return fmt.Errorf("serialize config file %q: %w", path, err)
 	}
 
-	if err := os.WriteFile(path, configBytes, 0600); err != nil {
+	lock, err := openFileLock(path+".lock", true)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := replacePrivateFile(path, configBytes); err != nil {
 		return fmt.Errorf("write config file %q: %w", path, err)
 	}
 
@@ -133,8 +149,6 @@ func defaultConfig() Config {
 		Credentials: CredentialsConfig{
 			DefaultProfile: "sandbox",
 			Username:       "your-username",
-			Password:       "your-password",
-			TOTP:           "JBSWY3DPEHPK3PXP",
 		},
 		Accounts: []Account{
 			{
@@ -208,6 +222,9 @@ func resolveEditor() (string, error) {
 		}
 	}
 
+	if runtime.GOOS == "windows" {
+		return "notepad.exe", nil
+	}
 	for _, candidate := range []string{"editor", "nano", "vim", "vi"} {
 		if _, err := exec.LookPath(candidate); err == nil {
 			return candidate, nil
@@ -234,8 +251,8 @@ func defaultRegionValue(config Config) string {
 }
 
 func validateRuntimeConfig(config Config) error {
-	if config.RefreshInterval <= 0 {
-		return fmt.Errorf("refresh-in-seconds must be greater than 0")
+	if config.RefreshInterval <= 0 || uint64(config.RefreshInterval) > uint64((1<<63-1)/time.Second) {
+		return fmt.Errorf("refresh-in-seconds must be positive and representable")
 	}
 	if len(config.Accounts) == 0 {
 		return fmt.Errorf("at least one account must be configured")
@@ -243,14 +260,22 @@ func validateRuntimeConfig(config Config) error {
 
 	labels := make(map[string]struct{}, len(config.Accounts))
 	for _, account := range config.Accounts {
-		label := strings.TrimSpace(account.Label)
-		if label == "" {
-			return fmt.Errorf("account label must not be empty")
+		label := account.Label
+		if !validProfileLabel(label) {
+			return fmt.Errorf("invalid AWS profile label %q", label)
 		}
 		if _, exists := labels[label]; exists {
 			return fmt.Errorf("account label %q is configured more than once", label)
 		}
 		labels[label] = struct{}{}
+		for _, name := range account.KubernetesContexts {
+			if strings.TrimSpace(name) == "" || strings.ContainsAny(name, "\x00\r\n") {
+				return fmt.Errorf("account %q has an invalid Kubernetes context name", label)
+			}
+		}
+	}
+	if len(config.Background.LegacyKubernetesContexts) > 0 {
+		return fmt.Errorf("move background.kubernetes-contexts to kubernetes-contexts under each AWS account")
 	}
 
 	defaultProfile := config.Credentials.DefaultProfile
@@ -263,4 +288,35 @@ func validateRuntimeConfig(config Config) error {
 	}
 
 	return nil
+}
+
+func saveDefaultProfile(path string, config Config) error {
+	lock, err := openFileLock(path+".lock", true)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var document yaml.Node
+	if yaml.Unmarshal(data, &document) != nil || len(document.Content) != 1 || document.Content[0].Kind != yaml.MappingNode {
+		return fmt.Errorf("invalid configuration in %s", path)
+	}
+	root := document.Content[0]
+	section := mappingValue(root, "credentials")
+	if section == nil {
+		section = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		setMappingValue(root, "credentials", section)
+	}
+	if section.Kind != yaml.MappingNode {
+		return fmt.Errorf("credentials must be a YAML mapping")
+	}
+	setMappingValue(section, "default", &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: config.Credentials.DefaultProfile})
+	updated, err := yaml.Marshal(&document)
+	if err != nil {
+		return fmt.Errorf("could not serialize updated settings")
+	}
+	return replacePrivateFile(path, updated)
 }

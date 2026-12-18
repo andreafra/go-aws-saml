@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"strings"
 	"testing"
@@ -261,5 +262,25 @@ func TestRenderIAMAuthTokenRequestMenuUsesAlignedColumns(t *testing.T) {
 	}
 	if !strings.Contains(rendered, "> secondary  cache-2  user-2") {
 		t.Fatalf("output = %q, want selected IAM auth token request row", rendered)
+	}
+}
+
+func TestAttachedTenantMenuSupportsReturningDetachingAndQuitting(t *testing.T) {
+	for _, test := range []struct {
+		name, input           string
+		quit, detach, changed bool
+	}{
+		{name: "back leaves the highlighted profile alone", input: "\x1b[Bd"},
+		{name: "choose and return", input: "\x1b[B d", changed: true},
+		{name: "ctrl c detaches", input: "\x03", detach: true},
+		{name: "q stops refresh", input: "q", quit: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			config := Config{Accounts: []Account{{Label: "prod"}, {Label: "test"}}, Credentials: CredentialsConfig{DefaultProfile: "prod"}}
+			result, err := chooseDefaultProfile(strings.NewReader(test.input), io.Discard, &config, true)
+			if err != nil || result.quit != test.quit || result.detach != test.detach || result.changed != test.changed || result.background {
+				t.Fatalf("menu result = %+v, error = %v", result, err)
+			}
+		})
 	}
 }

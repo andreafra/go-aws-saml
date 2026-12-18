@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"strings"
 	"testing"
@@ -21,7 +22,7 @@ func TestRefreshCredentialsWithSAMLPromptsAndSavesDefaultOnInitialRun(t *testing
 	restore := stubMainDependencies()
 	defer restore()
 
-	authenticateWithBrowserFn = func(config Config) (string, error) {
+	authenticateWithBrowserFn = func(_ context.Context, config Config) (string, error) {
 		return "saml-response", nil
 	}
 
@@ -31,13 +32,13 @@ func TestRefreshCredentialsWithSAMLPromptsAndSavesDefaultOnInitialRun(t *testing
 	}
 
 	var savedConfigs []Config
-	writeConfigFileFn = func(path string, config Config) error {
+	saveDefaultProfileFn = func(path string, config Config) error {
 		savedConfigs = append(savedConfigs, config)
 		return nil
 	}
 
 	assumeRolesCalled := false
-	assumeRolesFn = func(region string, accounts []Account, samlResponse string) ([]RoleWithAccount, error) {
+	assumeRolesFn = func(_ context.Context, region string, accounts []Account, samlResponse string) ([]RoleWithAccount, error) {
 		assumeRolesCalled = true
 		if region != "eu-west-1" {
 			t.Fatalf("region = %q, want eu-west-1", region)
@@ -45,7 +46,7 @@ func TestRefreshCredentialsWithSAMLPromptsAndSavesDefaultOnInitialRun(t *testing
 		if samlResponse != "saml-response" {
 			t.Fatalf("samlResponse = %q, want saml-response", samlResponse)
 		}
-		return nil, nil
+		return []RoleWithAccount{testRole("prod", "", "", "", "test")}, nil
 	}
 
 	writeCredentialsCalled := false
@@ -69,7 +70,7 @@ func TestRefreshCredentialsWithSAMLPromptsAndSavesDefaultOnInitialRun(t *testing
 		t.Fatal("refreshCredentialsWithSAML() quitRequested = true, want false")
 	}
 	if len(savedConfigs) != 1 {
-		t.Fatalf("writeConfigFile() calls = %d, want 1", len(savedConfigs))
+		t.Fatalf("saveDefaultProfile() calls = %d, want 1", len(savedConfigs))
 	}
 	if savedConfigs[0].Credentials.DefaultProfile != "prod" {
 		t.Fatalf("saved default profile = %q, want prod", savedConfigs[0].Credentials.DefaultProfile)
@@ -93,7 +94,7 @@ func TestRefreshCredentialsWithSAMLDoesNotPromptOnScheduledRefresh(t *testing.T)
 	restore := stubMainDependencies()
 	defer restore()
 
-	authenticateWithBrowserFn = func(config Config) (string, error) {
+	authenticateWithBrowserFn = func(_ context.Context, config Config) (string, error) {
 		return "saml-response", nil
 	}
 
@@ -102,12 +103,12 @@ func TestRefreshCredentialsWithSAMLDoesNotPromptOnScheduledRefresh(t *testing.T)
 		return defaultProfileSelectionResult{}, nil
 	}
 
-	writeConfigFileFn = func(path string, config Config) error {
-		t.Fatal("writeConfigFile() should not be called")
+	saveDefaultProfileFn = func(path string, config Config) error {
+		t.Fatal("saveDefaultProfile() should not be called")
 		return nil
 	}
 
-	assumeRolesFn = func(region string, accounts []Account, samlResponse string) ([]RoleWithAccount, error) {
+	assumeRolesFn = func(_ context.Context, region string, accounts []Account, samlResponse string) ([]RoleWithAccount, error) {
 		if region != "eu-west-1" {
 			t.Fatalf("region = %q, want eu-west-1", region)
 		}
@@ -147,7 +148,7 @@ func TestRefreshCredentialsWithSAMLRequestsBackgroundRun(t *testing.T) {
 	restore := stubMainDependencies()
 	defer restore()
 
-	authenticateWithBrowserFn = func(config Config) (string, error) {
+	authenticateWithBrowserFn = func(_ context.Context, config Config) (string, error) {
 		return "saml-response", nil
 	}
 
@@ -157,12 +158,12 @@ func TestRefreshCredentialsWithSAMLRequestsBackgroundRun(t *testing.T) {
 	}
 
 	var savedProfiles []string
-	writeConfigFileFn = func(path string, config Config) error {
+	saveDefaultProfileFn = func(path string, config Config) error {
 		savedProfiles = append(savedProfiles, config.Credentials.DefaultProfile)
 		return nil
 	}
 
-	assumeRolesFn = func(region string, accounts []Account, samlResponse string) ([]RoleWithAccount, error) {
+	assumeRolesFn = func(_ context.Context, region string, accounts []Account, samlResponse string) ([]RoleWithAccount, error) {
 		if region != "eu-west-1" {
 			t.Fatalf("region = %q, want eu-west-1", region)
 		}
@@ -187,7 +188,7 @@ func TestRefreshCredentialsWithSAMLRequestsBackgroundRun(t *testing.T) {
 		t.Fatal("refreshCredentialsWithSAML() quitRequested = true, want false")
 	}
 	if len(savedProfiles) != 1 {
-		t.Fatalf("writeConfigFile() calls = %d, want 1", len(savedProfiles))
+		t.Fatalf("saveDefaultProfile() calls = %d, want 1", len(savedProfiles))
 	}
 	if savedProfiles[0] != "sandbox" {
 		t.Fatalf("savedProfiles = %v, want [sandbox]", savedProfiles)
@@ -208,7 +209,7 @@ func TestRefreshCredentialsWithSAMLRequestsQuit(t *testing.T) {
 	restore := stubMainDependencies()
 	defer restore()
 
-	authenticateWithBrowserFn = func(config Config) (string, error) {
+	authenticateWithBrowserFn = func(_ context.Context, config Config) (string, error) {
 		return "saml-response", nil
 	}
 
@@ -217,11 +218,11 @@ func TestRefreshCredentialsWithSAMLRequestsQuit(t *testing.T) {
 		return defaultProfileSelectionResult{changed: true, quit: true}, nil
 	}
 
-	writeConfigFileFn = func(path string, config Config) error {
+	saveDefaultProfileFn = func(path string, config Config) error {
 		return nil
 	}
 
-	assumeRolesFn = func(region string, accounts []Account, samlResponse string) ([]RoleWithAccount, error) {
+	assumeRolesFn = func(_ context.Context, region string, accounts []Account, samlResponse string) ([]RoleWithAccount, error) {
 		if region != "eu-west-1" {
 			t.Fatalf("region = %q, want eu-west-1", region)
 		}
@@ -248,7 +249,7 @@ func TestRunSignURLWritesSignedURL(t *testing.T) {
 	restore := stubMainDependencies()
 	defer restore()
 
-	loadConfigFileFn = func(path string, stdin io.Reader, stdout io.Writer) (Config, error) {
+	readExistingConfigFn = func(path string) (Config, error) {
 		return Config{
 			Credentials: CredentialsConfig{DefaultProfile: "prod"},
 		}, nil
@@ -293,12 +294,12 @@ func TestRunReattachesToExistingBackgroundSession(t *testing.T) {
 		}, nil
 	}
 
-	reattachBackgroundSessionFn = func(stdout io.Writer) (bool, error) {
+	reattachBackgroundSessionFn = func(_ io.Reader, stdout io.Writer, _ string) (bool, error) {
 		_, _ = io.WriteString(stdout, "attached\n")
 		return true, nil
 	}
 
-	authenticateWithBrowserFn = func(config Config) (string, error) {
+	authenticateWithBrowserFn = func(_ context.Context, config Config) (string, error) {
 		t.Fatal("authenticateWithBrowser() should not be called when reattaching")
 		return "", nil
 	}
@@ -316,7 +317,7 @@ func TestRunBackgroundModeUsesManagedSession(t *testing.T) {
 	restore := stubMainDependencies()
 	defer restore()
 
-	loadConfigFileFn = func(path string, stdin io.Reader, stdout io.Writer) (Config, error) {
+	readExistingConfigFn = func(path string) (Config, error) {
 		return Config{
 			Region:          "eu-west-1",
 			RefreshInterval: 3500,
@@ -331,7 +332,7 @@ func TestRunBackgroundModeUsesManagedSession(t *testing.T) {
 		return nil
 	}
 
-	reattachBackgroundSessionFn = func(stdout io.Writer) (bool, error) {
+	reattachBackgroundSessionFn = func(_ io.Reader, stdout io.Writer, _ string) (bool, error) {
 		t.Fatal("reattachBackgroundSession() should not be called in --background-run mode")
 		return false, nil
 	}
@@ -346,7 +347,8 @@ func TestRunBackgroundModeUsesManagedSession(t *testing.T) {
 
 func stubMainDependencies() func() {
 	originalLoadConfigFileFn := loadConfigFileFn
-	originalWriteConfigFileFn := writeConfigFileFn
+	originalReadExistingConfigFn := readExistingConfigFn
+	originalWriteConfigFileFn := saveDefaultProfileFn
 	originalSelectDefaultProfileFn := selectDefaultProfileFn
 	originalAuthenticateWithBrowserFn := authenticateWithBrowserFn
 	originalAssumeRolesFn := assumeRolesFn
@@ -359,7 +361,8 @@ func stubMainDependencies() func() {
 
 	return func() {
 		loadConfigFileFn = originalLoadConfigFileFn
-		writeConfigFileFn = originalWriteConfigFileFn
+		readExistingConfigFn = originalReadExistingConfigFn
+		saveDefaultProfileFn = originalWriteConfigFileFn
 		selectDefaultProfileFn = originalSelectDefaultProfileFn
 		authenticateWithBrowserFn = originalAuthenticateWithBrowserFn
 		assumeRolesFn = originalAssumeRolesFn

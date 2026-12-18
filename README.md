@@ -23,8 +23,6 @@ region: eu-west-1 # optional; default AWS region for role assumption and signing
 credentials:
   default: <the account label to write as the AWS default profile>
   username: <your company username>
-  password: <your company password>
-  totp: <your 2FA totp code>
 
 accounts:
   - label: <your account label - call this whatever you want>
@@ -32,9 +30,15 @@ accounts:
     saml-provider: <your saml provider>
     env: <the environment name - call this whatever you want>
     account: <your AWS account number>
+    kubernetes-contexts:
+      - development # optional kubeconfig context checked with this account profile
+
+background:
+  tray: false # Windows only
 
 browser:
-  starting-url: <the starting url that sends you to login>
+  starting-url: <HTTPS URL that starts the login flow>
+  trusted-origins: [] # add any other HTTPS origin that hosts a login or TOTP form
   executable-path: "" # optional; path to the browser binary, useful on WSL
   headless: true # optional; set to false to display the browser window
   debug: false # optional; set to true to enable debug logs
@@ -59,6 +63,29 @@ iam-auth-token-requests:
     cache-name: cache-name-2
 ```
 
+Use this command to store the IdP password and TOTP **seed** in your system keychain.
+
+```bash
+go-aws-saml --set-secrets
+```
+
+The command uses Windows Credential Manager, macOS Keychain, or Linux Secret
+Service. Run it again to rotate the two values. On Linux, run in a user session
+with a Secret Service provider such as GNOME Keyring or a compatible KWallet.
+Headless Linux and WSL need a D-Bus session and a running, accessible provider.
+
+If an existing config contains `credentials.password` or `credentials.totp`,
+interactive startup offers to migrate them. You can also run
+`go-aws-saml --migrate-secrets`. The app removes those YAML entries after it
+verifies the keychain entry. A failed migration leaves the YAML intact. An
+existing copy or backup of the old config may still contain the original values.
+
+Each refresh writes the successful profiles to `~/.aws/credentials` (or
+`AWS_SHARED_CREDENTIALS_FILE` when set). Failed and unrelated profiles are
+preserved. The app keeps the previous `[default]` credentials if the selected
+account fails to refresh. Existing `credentials.bak` files from older versions
+can contain previous credentials.
+
 The account whose label matches `credentials.default` is also written to the
 `[default]` profile in `~/.aws/credentials`.
 
@@ -78,7 +105,24 @@ In the interactive tenant selector:
 - `q` quits
 - `d` starts the refresh loop in the background and returns control to the shell
 
-If a background refresh loop is already running, starting `go-aws-saml` again reattaches to that existing loop instead of launching a second one. Press `Ctrl+C` to detach from the attached view while leaving the background refresh loop running.
+Starting `go-aws-saml` while a background worker is running opens its log view.
+Press `p` to open the tenant menu for default profile selection and IAM token
+generation. In the tenant menu, `d` returns to the log view. In the log view,
+`d` or `Ctrl+C` detaches and leaves the worker running. Press `q` in the log
+view or tenant menu to stop the worker and close the view.
+
+Run `go-aws-saml --stop-background` to stop the worker. On Windows, enabling
+`background.tray` adds an icon in the notification area after the next background
+launch. Its menu shows the last refresh, each profile's refresh status and
+known expiry, AWS CLI connectivity, and Kubernetes API readiness. Use **Refresh
+now**, **Check connections**, or **Quit** from the icon. AWS checks use AWS CLI
+v2. Set `kubernetes-contexts` under each AWS account (for example, `prod-eks`
+under the `prod` account and `test-eks` under the `test` account). Each
+`kubectl` check uses the account label as `AWS_PROFILE` and appears beneath
+that account in the tray. If the context's kubeconfig exec plugin pins an
+AWS profile, use the same profile as the account. Move any existing
+`background.kubernetes-contexts` list into the corresponding account entries.
+The checks run after each refresh attempt and on demand.
 
 You can also generate a signed URL directly:
 
@@ -86,11 +130,7 @@ You can also generate a signed URL directly:
 go-aws-saml --sign-url 'https://cache.example.com/?Action=connect&User=iam-user'
 ```
 
-On WSL, `headless: false` only helps if the launched browser can display a GUI.
-If you want to use Windows Chrome from WSL, set:
-
-```yaml
-browser:
-  executable-path: /mnt/c/Program Files/Google/Chrome/Application/chrome.exe
-  headless: false
-```
+On WSL, use a Chromium build running inside WSL. Set
+`browser.executable-path` if it is outside Chromium's standard installation
+paths. For Windows Chrome, run the Windows build of go-aws-saml so the
+browser and application can share a local DevTools pipe.

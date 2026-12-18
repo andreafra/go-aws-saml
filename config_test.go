@@ -186,3 +186,24 @@ func validRuntimeConfig() Config {
 		RefreshInterval: 3500,
 	}
 }
+
+func TestKubernetesContextsConfiguredPerAccount(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yml")
+	if err := os.WriteFile(path, []byte("refresh-in-seconds: 60\naccounts:\n  - label: prod\n    kubernetes-contexts: [prod-eks]\n  - label: test\n    kubernetes-contexts: [test-eks]\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	config, err := readConfigFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateRuntimeConfig(config); err != nil {
+		t.Fatal(err)
+	}
+	if config.Accounts[0].KubernetesContexts[0] != "prod-eks" || config.Accounts[1].KubernetesContexts[0] != "test-eks" {
+		t.Fatal("account context mapping was not loaded")
+	}
+	config.Background.LegacyKubernetesContexts = []string{"legacy"}
+	if err := validateRuntimeConfig(config); err == nil || !strings.Contains(err.Error(), "move background.kubernetes-contexts") {
+		t.Fatalf("expected migration message, got %v", err)
+	}
+}

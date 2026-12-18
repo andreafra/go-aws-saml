@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -11,7 +13,8 @@ import (
 
 var (
 	loadConfigFileFn                 = loadConfigFile
-	writeConfigFileFn                = writeConfigFile
+	readExistingConfigFn             = readConfigFile
+	saveDefaultProfileFn             = saveDefaultProfile
 	selectDefaultProfileFn           = selectDefaultProfile
 	authenticateWithBrowserFn        = authenticateWithBrowser
 	assumeRolesFn                    = assumeRoles
@@ -36,6 +39,9 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 
 	selectDefault := flags.Bool("select-default", false, "choose the account written as the AWS default profile")
 	backgroundRun := flags.Bool("background-run", false, "")
+	stopBackground := flags.Bool("stop-background", false, "stop the running background refresh")
+	migrateSecrets := flags.Bool("migrate-secrets", false, "move plaintext IdP secrets to the system keychain")
+	setSecrets := flags.Bool("set-secrets", false, "enter or rotate IdP secrets in the system keychain")
 	signURL := flags.String("sign-url", "", "generate a SigV4-signed URL using the selected tenant credentials")
 	signService := flags.String("sign-service", "elasticache", "AWS service name to use for SigV4 signing")
 	signRegion := flags.String("sign-region", "", "AWS region to use for SigV4 signing; defaults to the selected profile region")
@@ -45,14 +51,32 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 		return err
 	}
 
+	if *stopBackground {
+		return stopBackgroundSession(stdout)
+	}
+	if *migrateSecrets && *setSecrets {
+		return fmt.Errorf("choose either --migrate-secrets or --set-secrets")
+	}
+
 	configPath, err := defaultConfigPath()
 	if err != nil {
 		return err
 	}
 
-	config, err := loadConfigFileFn(configPath, stdin, stdout)
+	if *migrateSecrets {
+		return storeIdPSecrets(configPath, stdin, stdout, false)
+	}
+	load := loadConfigFileFn
+	if *backgroundRun || *signURL != "" {
+		load = func(path string, _ io.Reader, _ io.Writer) (Config, error) { return readExistingConfigFn(path) }
+	}
+	config, err := load(configPath, stdin, stdout)
 	if err != nil {
 		return err
+	}
+
+	if *setSecrets {
+		return storeIdPSecrets(configPath, stdin, stdout, true)
 	}
 
 	if *selectDefault {
@@ -63,7 +87,7 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 		if !result.changed {
 			return nil
 		}
-		if err := writeConfigFileFn(configPath, config); err != nil {
+		if err := saveDefaultProfileFn(configPath, config); err != nil {
 			return err
 		}
 		_, _ = fmt.Fprintf(stdout, "Saved %s with credentials.default = %q\n", configPath, config.Credentials.DefaultProfile)
@@ -79,6 +103,9 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 		return nil
 	}
 
+	if !*backgroundRun {
+		offerSecretMigration(configPath, &config, stdin, os.Stderr, false)
+	}
 	if err := validateRuntimeConfig(config); err != nil {
 		return err
 	}
@@ -89,80 +116,55 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 		return runManagedBackgroundSessionFn(stdin, stdout, configPath, &config)
 	}
 
-	if attached, err := reattachBackgroundSessionFn(stdout); err != nil {
+	if attached, err := reattachBackgroundSessionFn(stdin, stdout, configPath); err != nil {
 		return err
 	} else if attached {
 		return nil
 	}
 
-	return runRefreshLoop(stdin, stdout, configPath, &config, true, true)
+	return runRefreshLoop(stdin, stdout, configPath, &config)
 }
 
-func runRefreshLoop(stdin io.Reader, stdout io.Writer, configPath string, config *Config, promptForDefault bool, initialRefresh bool) error {
-	refreshTicker := time.NewTicker(time.Duration(config.RefreshInterval) * time.Second)
-	defer refreshTicker.Stop()
-
-	if initialRefresh {
-		backgroundSessionLogf("running initial refresh")
-		backgroundRequested, quitRequested, err := refreshCredentialsWithSAML(stdin, stdout, configPath, config, promptForDefault)
-		if err != nil {
-			backgroundSessionLogf("initial refresh failed: %v", err)
+func runRefreshLoop(stdin io.Reader, stdout io.Writer, configPath string, config *Config) error {
+	backgroundRequested, quitRequested, err := refreshCredentialsWithSAML(stdin, stdout, configPath, config, true)
+	if quitRequested {
+		return err
+	}
+	if err != nil {
+		fmt.Fprintln(stdout, err)
+	}
+	if backgroundRequested {
+		if err := startBackgroundProcessFn(); err != nil {
 			return err
 		}
-		backgroundSessionLogf("initial refresh completed")
-		if quitRequested {
-			return nil
-		}
-		if backgroundRequested {
-			if err := startBackgroundProcessFn(); err != nil {
-				return err
-			}
-			_, _ = fmt.Fprintln(stdout, "Background refresh started.")
-			return nil
-		}
+		fmt.Fprintln(stdout, "Background refresh started.")
+		return nil
 	}
-
-	for range refreshTicker.C {
-		backgroundSessionLogf("running scheduled refresh")
-		backgroundRequested, quitRequested, err := refreshCredentialsWithSAML(stdin, stdout, configPath, config, false)
+	ticker := time.NewTicker(time.Duration(config.RefreshInterval) * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		_, _, err := refreshCredentialsWithSAML(stdin, stdout, configPath, config, false)
 		if err != nil {
-			backgroundSessionLogf("scheduled refresh failed: %v", err)
-			return err
+			fmt.Fprintln(stdout, err)
 		}
-		backgroundSessionLogf("scheduled refresh completed")
-		if quitRequested {
-			return nil
-		}
-		if backgroundRequested {
-			if err := startBackgroundProcessFn(); err != nil {
-				return err
-			}
-			_, _ = fmt.Fprintln(stdout, "Background refresh started.")
-			return nil
-		}
+		ticker.Reset(time.Duration(config.RefreshInterval) * time.Second)
 	}
-
 	return nil
 }
 
 func refreshCredentialsWithSAML(stdin io.Reader, stdout io.Writer, configPath string, config *Config, promptForDefault bool) (bool, bool, error) {
 	runtimeDebugLogln("Refreshing credentials...")
 
-	samlResponse, err := authenticateWithBrowserFn(*config)
-	if err != nil {
-		return false, false, err
-	}
-
 	backgroundRequested := false
 	quitRequested := false
 	if promptForDefault {
 		result, err := selectDefaultProfileFn(stdin, stdout, config)
 		if err != nil {
-			return false, false, err
+			return false, true, err
 		}
 		if result.changed {
-			if err := writeConfigFileFn(configPath, *config); err != nil {
-				return false, false, err
+			if err := saveDefaultProfileFn(configPath, *config); err != nil {
+				return false, true, err
 			}
 			_, _ = fmt.Fprintf(stdout, "Saved %s with credentials.default = %q\n", configPath, config.Credentials.DefaultProfile)
 		}
@@ -170,15 +172,41 @@ func refreshCredentialsWithSAML(stdin io.Reader, stdout io.Writer, configPath st
 		quitRequested = result.quit
 	}
 
-	roles, err := assumeRolesFn(config.Region, config.Accounts, samlResponse)
+	if backgroundRequested || quitRequested {
+		return backgroundRequested, quitRequested, nil
+	}
+	_, err := performCredentialRefresh(context.Background(), configPath, *config)
+	return false, false, err
+}
+
+func performCredentialRefresh(ctx context.Context, configPath string, config Config) ([]RoleWithAccount, error) {
+	// Keep runtime options stable while allowing credential migration and rotation.
+	if latest, err := readConfigFile(configPath); err == nil {
+		config.Credentials = latest.Credentials
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	assertion, err := authenticateWithBrowserFn(ctx, config)
 	if err != nil {
-		return false, false, err
+		return nil, err
 	}
-
+	roles, failures := assumeRolesFn(ctx, config.Region, config.Accounts, assertion)
+	if len(roles) == 0 || ctx.Err() != nil {
+		return nil, errors.Join(failures, ctx.Err())
+	}
 	if err := writeRolesToAWSCredentialsFileFn(roles, config.Credentials.DefaultProfile); err != nil {
-		return false, false, err
+		return nil, errors.Join(failures, err)
 	}
-
-	runtimeDebugLogf("Next refresh in %v", time.Duration(config.RefreshInterval)*time.Second)
-	return backgroundRequested, quitRequested, nil
+	if failures != nil && config.Credentials.DefaultProfile != "" {
+		defaultUpdated := false
+		for _, role := range roles {
+			if role.Account.Label == config.Credentials.DefaultProfile {
+				defaultUpdated = true
+			}
+		}
+		if !defaultUpdated {
+			failures = errors.Join(failures, fmt.Errorf("default profile was retained"))
+		}
+	}
+	return roles, failures
 }

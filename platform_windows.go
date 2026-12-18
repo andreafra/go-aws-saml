@@ -12,10 +12,8 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const windowsStillActive = 259
-
 func backgroundSysProcAttr() *syscall.SysProcAttr {
-	return &syscall.SysProcAttr{CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP}
+	return &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
 }
 
 func releaseBackgroundProcess(process *os.Process) error {
@@ -27,15 +25,15 @@ func processRunning(pid int) (bool, error) {
 		return false, nil
 	}
 
-	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	handle, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid))
 	if err == nil {
 		defer windows.CloseHandle(handle)
 
-		var exitCode uint32
-		if err := windows.GetExitCodeProcess(handle, &exitCode); err != nil {
-			return false, fmt.Errorf("check background session pid %d exit code: %w", pid, err)
+		result, err := windows.WaitForSingleObject(handle, 0)
+		if err != nil {
+			return false, fmt.Errorf("check background process %d: %w", pid, err)
 		}
-		return exitCode == windowsStillActive, nil
+		return result == uint32(windows.WAIT_TIMEOUT), nil
 	}
 	if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
 		return false, nil
